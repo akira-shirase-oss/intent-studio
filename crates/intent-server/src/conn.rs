@@ -18,6 +18,12 @@
 //!   IPv6 /64) holds at most `max_per_address` connections, so a single client cannot take the
 //!   whole cap. A trusted proxy is exempt: it carries many clients, which the per-address
 //!   request limits then tell apart by `X-Forwarded-For`.
+//! - **Refusals arrive as statuses, not resets.** An early refusal — a body limit, an
+//!   unauthenticated route — is answered while the client may still be writing. Closing
+//!   the socket with those unread bytes sends RST, which some client stacks answer by
+//!   discarding the buffered response (the refusal never arrives). Every ended
+//!   connection instead sends FIN and briefly keeps reading (`drain_after_close`),
+//!   bounded in time and bytes, so the response survives to be read.
 //! - Graceful shutdown: on stop, accepting ends and every connection finishes its current
 //!   request and closes; the caller bounds the wait.
 //!
@@ -46,7 +52,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use intent_domain::ratelimit::AddressKey;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::Sleep,
@@ -182,66 +188,161 @@ pub async fn serve(
             continue;
         };
         let _ = stream.set_nodelay(true);
+        // The closing drain needs the socket to outlive hyper's handle, and a
+        // tokio stream cannot be cloned — `split_for_drain` dup's the descriptor.
+        let Some((stream, drain)) = split_for_drain(stream) else {
+            continue;
+        };
         stats.open.fetch_add(1, Ordering::Relaxed);
-        let served = Arc::new(AtomicU32::new(0));
-        let cap = limits.max_requests_per_connection;
-        let retired = stats.clone();
-        let service = ServiceBuilder::new()
-            .map_request(
-                move |mut request: axum::extract::Request<hyper::body::Incoming>| {
-                    request
-                        .extensions_mut()
-                        .insert(ConnectInfo::<SocketAddr>(peer));
-                    request
-                },
-            )
-            .map_response(move |mut response: axum::response::Response| {
-                // The request that reaches the cap is answered, then the connection closes.
-                if served.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= cap {
-                    response
-                        .headers_mut()
-                        .insert(header::CONNECTION, HeaderValue::from_static("close"));
-                    retired.retired_total.fetch_add(1, Ordering::Relaxed);
-                }
-                response
-            })
-            .service(router.clone());
-        let io = TokioIo::new(WriteDeadline::new(
+        connections.spawn(serve_connection(
             stream,
-            limits.write_stall,
+            drain,
+            router.clone(),
+            limits,
+            peer,
+            permit,
+            slot,
             stats.clone(),
+            stop.clone(),
         ));
-        let connection = http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(limits.header_read_timeout)
-            .keep_alive(true)
-            .serve_connection(io, hyper_util::service::TowerToHyperService::new(service));
-        let (stop, stats, max_age) = (stop.clone(), stats.clone(), limits.max_age);
-        connections.spawn(async move {
-            let (_permit, _slot) = (permit, slot);
-            let mut connection = std::pin::pin!(connection);
-            tokio::select! {
-                result = connection.as_mut() => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "connection ended with an error");
-                    }
-                }
-                () = stop.cancelled() => {
-                    connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
-                }
-                () = tokio::time::sleep(max_age) => {
-                    // Old enough: finish the request in flight, then close.
-                    stats.retired_total.fetch_add(1, Ordering::Relaxed);
-                    connection.as_mut().graceful_shutdown();
-                    let _ = connection.await;
-                }
-            }
-            stats.open.fetch_sub(1, Ordering::Relaxed);
-        });
     }
     connections.close();
     connections
+}
+
+/// One accepted connection, served to its end: hyper's HTTP/1 loop with the
+/// header-read timer, the request/response counting layer, the `max_age`
+/// retirement and the `stop` graceful-shutdown both racing it — then the
+/// closing drain and the counters' release.
+#[expect(clippy::too_many_arguments, reason = "the loop's per-connection state")]
+async fn serve_connection(
+    stream: TcpStream,
+    drain: Option<TcpStream>,
+    router: Router,
+    limits: ConnectionLimits,
+    peer: SocketAddr,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    slot: Option<AddressSlot>,
+    stats: Arc<ConnectionStats>,
+    stop: CancellationToken,
+) {
+    let served = Arc::new(AtomicU32::new(0));
+    let cap = limits.max_requests_per_connection;
+    let retired = stats.clone();
+    let service = ServiceBuilder::new()
+        .map_request(
+            move |mut request: axum::extract::Request<hyper::body::Incoming>| {
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo::<SocketAddr>(peer));
+                request
+            },
+        )
+        .map_response(move |mut response: axum::response::Response| {
+            // The request that reaches the cap is answered, then the connection closes.
+            if served.fetch_add(1, Ordering::Relaxed).saturating_add(1) >= cap {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("close"));
+                retired.retired_total.fetch_add(1, Ordering::Relaxed);
+            }
+            response
+        })
+        .service(router);
+    let io = TokioIo::new(WriteDeadline::new(
+        stream,
+        limits.write_stall,
+        stats.clone(),
+    ));
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout)
+        .keep_alive(true)
+        .serve_connection(io, hyper_util::service::TowerToHyperService::new(service));
+    let (_permit, _slot) = (permit, slot);
+    let mut connection = std::pin::pin!(connection);
+    tokio::select! {
+        result = connection.as_mut() => {
+            if let Err(error) = result {
+                tracing::debug!(%error, "connection ended with an error");
+            }
+        }
+        () = stop.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+        () = tokio::time::sleep(limits.max_age) => {
+            // Old enough: finish the request in flight, then close.
+            stats.retired_total.fetch_add(1, Ordering::Relaxed);
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+    if let Some(mut drain) = drain {
+        drain_after_close(&mut drain, CLOSE_DRAIN_LINGER, CLOSE_DRAIN_BYTES).await;
+    }
+    stats.open.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// A tokio stream cannot be cloned, but the closing drain needs the socket to
+/// outlive hyper's handle (`drain_after_close`): go through `std`, where
+/// `try_clone` makes a second descriptor on the same socket. A failure loses
+/// only the courtesy (a `None` drain) — except a stream we cannot even return
+/// to the runtime, which is not worth serving on.
+fn split_for_drain(stream: TcpStream) -> Option<(TcpStream, Option<TcpStream>)> {
+    let std = match stream.into_std() {
+        Ok(std) => std,
+        Err(error) => {
+            tracing::debug!(%error, "accepted stream could not leave the runtime");
+            return None;
+        }
+    };
+    let drain = std
+        .try_clone()
+        .ok()
+        .and_then(|clone| TcpStream::from_std(clone).ok());
+    match TcpStream::from_std(std) {
+        Ok(stream) => Some((stream, drain)),
+        Err(error) => {
+            tracing::debug!(%error, "accepted stream could not re-enter the runtime");
+            None
+        }
+    }
+}
+
+/// Longest a closing connection keeps reading for request bytes the handler never
+/// consumed — a refusal answered while the client was still writing. In-flight
+/// bytes arrive within a round trip; this covers them with margin.
+const CLOSE_DRAIN_LINGER: Duration = Duration::from_secs(1);
+/// Most unread bytes the closing drain consumes: far past any honest TCP window,
+/// so an honest client's remainder always fits. A client still streaming past it
+/// earns the reset a plain close would have sent.
+const CLOSE_DRAIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sends FIN, then briefly keeps reading, so the response already on the wire is not
+/// destroyed by a reset: closing a socket that still holds unread bytes sends RST,
+/// which some client stacks answer by discarding buffered response data — the
+/// refusal status never arrives (the intermittent `IncompleteMessage` in
+/// `attacks/bodies.rs`). The client instead reads the status it was sent, then the
+/// end of the stream. The linger is bounded in time and bytes, so a client that
+/// outlasts it cannot hold the task; it just earns the reset anyway. Returns the
+/// count drained — tests measure it.
+async fn drain_after_close(stream: &mut TcpStream, linger: Duration, max_bytes: usize) -> usize {
+    // FIN first: the response just sent is final, and the peer may stop writing.
+    let _ = stream.shutdown().await;
+    let mut drained = 0usize;
+    let _ = tokio::time::timeout(linger, async {
+        let mut buffer = [0u8; 8 * 1024];
+        while drained < max_bytes {
+            let room = (max_bytes - drained).min(buffer.len());
+            match stream.read(&mut buffer[..room]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
+    drained
 }
 
 /// A stream whose writes fail after `stall` without progress.
@@ -337,5 +438,88 @@ impl AsyncWrite for WriteDeadline {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let poll = Pin::new(&mut self.inner).poll_shutdown(cx);
         self.pending_or_stalled(cx, poll)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::drain_after_close;
+
+    const REFUSAL: &[u8] =
+        b"HTTP/1.1 413 Payload Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    /// The refusal is already on the wire while the client's oversized body is
+    /// still arriving: FIN lets the client finish reading the status — as a
+    /// status, not a reset — and the drain consumes what the handler never
+    /// read, so the close itself stays a FIN.
+    #[tokio::test]
+    async fn the_closing_drain_consumes_the_unsent_body_and_finishes_the_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        let writer = tokio::spawn(async move {
+            client.write_all(&vec![b'x'; 64 * 1024]).await.unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        server.write_all(REFUSAL).await.unwrap();
+
+        let drained = drain_after_close(&mut server, Duration::from_secs(5), 4 * 1024 * 1024).await;
+        assert_eq!(drained, 64 * 1024, "the drain left the unread body behind");
+
+        let got = tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the client could not finish the refusal")
+            .unwrap();
+        assert!(got.starts_with(b"HTTP/1.1 413"), "got {got:?}");
+    }
+
+    /// The byte bound: a client still streaming past it stops being drained.
+    #[tokio::test]
+    async fn the_closing_drain_stops_at_its_byte_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        let writer = tokio::spawn(async move {
+            // Write what fits; a reset on the rest is the earned outcome, not
+            // the test's business.
+            let _ = client.write_all(&vec![b'x'; 64 * 1024]).await;
+        });
+        let drained = drain_after_close(&mut server, Duration::from_secs(5), 8 * 1024).await;
+        assert_eq!(drained, 8 * 1024, "the drain read past its bound");
+        writer.abort();
+    }
+
+    /// The time bound: a client that holds the socket open without writing
+    /// cannot hold the task past the linger.
+    #[tokio::test]
+    async fn the_closing_drain_ends_at_its_linger() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        let started = Instant::now();
+        let drained = drain_after_close(&mut server, Duration::from_millis(200), 4096).await;
+        assert_eq!(drained, 0);
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "the drain did not wait out the linger"
+        );
     }
 }

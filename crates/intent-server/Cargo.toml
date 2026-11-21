@@ -40,10 +40,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 
-# PR_SET_DUMPABLE is Linux-only.
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", features = ["process"] }
-
 [dev-dependencies]
 # Test fixtures only (an image to upload); the server itself never links a decoder (A6).
 image.workspace = true

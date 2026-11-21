@@ -23,6 +23,7 @@ use tokio::{
 };
 
 pub mod browser;
+pub mod harden;
 
 /// Largest input a job takes (10 MiB).
 pub const MAX_INPUT_BYTES: usize = 10 * 1024 * 1024;

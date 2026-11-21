@@ -65,6 +65,10 @@ pub struct BrowserJob {
     pub max_procs: u64,
     /// `RLIMIT_FSIZE` bytes — screenshots and reports live on the job's tmpfs.
     pub max_file_bytes: u64,
+    /// `RLIMIT_NOFILE` descriptors per process: the shell-`ulimit` chain had no
+    /// descriptor bound, so a jailed tree could chase the host's fd ceiling.
+    /// 1024 is the usual soft bound — generous for a headless renderer.
+    pub max_fds: u64,
     /// Bytes of stdout the driver will read before cutting the job off.
     pub max_output_bytes: u64,
     /// The armed holes — a field a shipped build cannot even name: the flags
@@ -109,6 +113,7 @@ impl Default for BrowserJob {
             mem_bytes: 4 << 30,
             max_procs: 128,
             max_file_bytes: 32 << 20,
+            max_fds: 1024,
             max_output_bytes: 4 << 20,
             #[cfg(feature = "mutation-seams")]
             holes: BrowserHoles::default(),
@@ -230,31 +235,48 @@ const OUTER_ARGS: [&str; 3] = ["--user", "--map-root-user", "--"];
 /// `idmap` stage *verifies* the mapped state in the order the writes happen
 /// (uid root, setgroups denied, gid root): a util-linux variant that maps
 /// less, or a map that vanished, names `idmap` before the second `unshare`
-/// runs. `$1` is the jail script; the remaining parameters pass through to
-/// it (`{0}` is the flag set the caller substituted).
+/// runs. Then the `limits` stage wraps the rest of the launch in `prlimit`
+/// (dash's `ulimit` has no `-u`/`-v` — CI 44900764407 died at `limits` on
+/// exactly that) and hands off to the middle script. `$1` is the middle
+/// script, `$2` the jail script; the remaining parameters pass through
+/// (`{0}` is the `prlimit` flag set the caller substituted).
 #[cfg(any(target_os = "linux", test))]
-fn inner_script(inner_flags: &str) -> String {
+fn inner_script(prlimit: &str) -> String {
     format!(
         "echo '{MARKER}idmap' >&2;\
          [ \"$(id -u)\" = 0 ] || {{ echo 'idmap: inner uid is not 0' >&2; exit 81; }};\
          [ \"$(cat /proc/self/setgroups)\" = deny ] || {{ echo 'idmap: setgroups is not deny' >&2; exit 82; }};\
          [ \"$(id -g)\" = 0 ] || {{ echo 'idmap: inner gid is not 0' >&2; exit 83; }};\
-         echo '{MARKER}unshare(net/mount/ipc/pid)' >&2;\
+         echo '{MARKER}limits' >&2;\
+         mid=$1; real=$2; shift 2;\
+         exec prlimit {prlimit} -- sh -c \"$mid\" sh \"$real\" \"$@\""
+    )
+}
+
+/// The middle script `prlimit` runs inside the new user namespace: it emits
+/// the second-unshare marker and execs the namespace `unshare` itself — the
+/// two stages sit on either side of one `exec`, so they need a shell each.
+/// `$1` is the jail script; the remaining parameters pass through (`{0}` is
+/// the flag set the caller substituted).
+#[cfg(any(target_os = "linux", test))]
+fn mid_script(inner_flags: &str) -> String {
+    format!(
+        "echo '{MARKER}unshare(net/mount/ipc/pid)' >&2;\
          real=$1; shift;\
          exec unshare {inner_flags} -- sh -c \"$real\" sh \"$@\""
     )
 }
 
-/// The jail script the second `unshare` execs: resource limits, the tmpfs
-/// and bind mounts, `pivot_root`, then the payload. `$1` is the bundle, `$2`
-/// the program, the rest its args. The jail root gets its own tmpfs mount:
-/// `pivot_root` refuses (`EINVAL`) a new root that is not a mount point, so
-/// a directory on the outer `/tmp` tmpfs could never pivot. The `-x` probe
-/// before `exec` keeps a program that does not resolve inside the jail at
-/// the `exec` stage (exit 88) instead of letting the shell's 127 blur into
-/// a payload crash.
+/// The jail script the second `unshare` execs: the tmpfs and bind mounts,
+/// `pivot_root`, then the payload. `$1` is the bundle, `$2` the program, the
+/// rest its args. The jail root gets its own tmpfs mount: `pivot_root`
+/// refuses (`EINVAL`) a new root that is not a mount point, so a directory
+/// on the outer `/tmp` tmpfs could never pivot. The `-x` probe before
+/// `exec` keeps a program that does not resolve inside the jail at the
+/// `exec` stage (exit 88) instead of letting the shell's 127 blur into a
+/// payload crash.
 #[cfg(any(target_os = "linux", test))]
-fn jail_script(limits: &str, host_mounts: bool) -> String {
+fn jail_script(host_mounts: bool) -> String {
     let exec = format!(
         "echo '{MARKER}exec' >&2;\
          prog=\"$2\";shift 2;\
@@ -262,11 +284,10 @@ fn jail_script(limits: &str, host_mounts: bool) -> String {
          exec \"$prog\" \"$@\""
     );
     if host_mounts {
-        format!("{limits}cd \"$1\";{exec}")
+        format!("cd \"$1\";{exec}")
     } else {
         format!(
-            "{limits}\
-             echo '{MARKER}mount' >&2;\
+            "echo '{MARKER}mount' >&2;\
              mount -t tmpfs -o nosuid,nodev tmpfs /tmp || exit 84;\
              NR=/tmp/jail;mkdir -p \"$NR\" || exit 84;\
              mount -t tmpfs -o nosuid,nodev tmpfs \"$NR\" || exit 84;\
@@ -293,27 +314,29 @@ fn jail_script(limits: &str, host_mounts: bool) -> String {
     }
 }
 
-/// The limits block at the head of the jail script — every limit is
-/// fail-closed (`exit 85`): a bound the shell cannot set is a wall it must
-/// not silently leave open.
+/// The `prlimit` flags applied around the second `unshare`: resource bounds
+/// from util-linux, not shell builtins — dash's `ulimit` has no `-u`/`-v`,
+/// which is exactly what CI 44900764407 died on at `limits`. `prlimit` must
+/// run *inside* the user namespace: `RLIMIT_NPROC` counts tasks in the
+/// task's user namespace at fork, so a bound set outside would be counted
+/// against the caller's whole host-uid process tree, not this jail.
 #[cfg(any(target_os = "linux", test))]
-fn limits_script(job: &BrowserJob) -> String {
+fn prlimit_args(job: &BrowserJob) -> String {
     format!(
-        "echo '{MARKER}limits' >&2;\
-         ulimit -t {cpu} || exit 85;{as_}ulimit -u {procs} || exit 85;\
-         ulimit -f {files} || exit 85;",
+        "--cpu={cpu} {as_}--nproc={procs} --fsize={files} --nofile={fds}",
         cpu = job.cpu_secs,
         as_ = if job.unbounded_mem() {
             String::new()
         } else {
-            format!("ulimit -v {} || exit 85;", job.mem_bytes / 1024)
+            format!("--as={} ", job.mem_bytes)
         },
         procs = if job.unbounded_procs() {
             "unlimited".to_owned()
         } else {
             job.max_procs.to_string()
         },
-        files = (job.max_file_bytes / 512).max(1),
+        files = job.max_file_bytes,
+        fds = job.max_fds,
     )
 }
 
@@ -369,13 +392,13 @@ fn jail_failure(stderr: &[u8], code: Option<i32>) -> BrowserRefusal {
 /// The confined spawn, in two stages so a refusal names its step: an outer
 /// `unshare --user --map-root-user` gives a user namespace with the caller's
 /// euid/egid mapped to root (unshare itself performs the `uid_map`, setgroups
-/// deny, `gid_map` writes — in that order — before the exec), then a second
-/// `unshare` adds net (no route, no DNS), mount, ipc and pid —
-/// `--fork --kill-child` keeps the tree inside. The jail script then
-/// mounts a private tmpfs, binds the bundle and system trees read-only,
-/// `pivot_root`s so no host path exists, applies `ulimit` bounds and execs
-/// the payload. Parameters reach the shells only as positional arguments,
-/// never inside their strings.
+/// deny, `gid_map` writes — in that order — before the exec), `prlimit`
+/// applies the resource bounds inside it, then a second `unshare` adds net
+/// (no route, no DNS), mount, ipc and pid — `--fork --kill-child` keeps the
+/// tree inside. The jail script then mounts a private tmpfs, binds the
+/// bundle and system trees read-only, `pivot_root`s so no host path exists,
+/// and execs the payload. Parameters reach the shells only as positional
+/// arguments, never inside their strings.
 #[cfg(target_os = "linux")]
 fn confined_command(job: &BrowserJob) -> tokio::process::Command {
     use std::process::Stdio;
@@ -389,14 +412,14 @@ fn confined_command(job: &BrowserJob) -> tokio::process::Command {
         inner_flags.push_str("--mount ");
     }
     inner_flags.push_str("--ipc --pid --fork --kill-child");
-    let limits = limits_script(job);
     let mut cmd = Command::new("unshare");
     cmd.args(OUTER_ARGS)
         .arg("sh")
         .arg("-c")
-        .arg(inner_script(&inner_flags))
+        .arg(inner_script(&prlimit_args(job)))
         .arg("sh")
-        .arg(jail_script(&limits, job.host_mounts()))
+        .arg(mid_script(&inner_flags))
+        .arg(jail_script(job.host_mounts()))
         .arg(&job.bundle_dir)
         .arg(&job.program)
         .args(&job.args)
@@ -613,7 +636,7 @@ mod tests {
         // whose uid is not yet mapped: a self-write of `setgroups` is what
         // CI run 44899063312 died on. `--map-root-user` is the map writer —
         // the inner shell may only read the resulting state.
-        let script = inner_script("--ipc --pid");
+        let script = inner_script("--cpu=30");
         assert!(
             !script.contains("> /proc/self/"),
             "the inner shell must never write its own map files: {script}"
@@ -762,17 +785,60 @@ mod tests {
     }
 
     #[test]
+    fn the_limits_stage_wraps_the_chain_in_prlimit() {
+        // dash's `ulimit` has no `-u`/`-v` — util-linux's `prlimit` applies
+        // every bound around the second `unshare`, under the `limits`
+        // marker and inside the user namespace (`RLIMIT_NPROC` counts the
+        // namespace's tasks, not the host uid's whole tree).
+        let job = BrowserJob {
+            cpu_secs: 30,
+            mem_bytes: 256 << 20,
+            max_procs: 64,
+            max_file_bytes: 8 << 20,
+            max_fds: 96,
+            ..BrowserJob::default()
+        };
+        let flags = prlimit_args(&job);
+        for needle in [
+            "--cpu=30",
+            "--as=268435456",
+            "--nproc=64",
+            "--fsize=8388608",
+            "--nofile=96",
+        ] {
+            assert!(flags.contains(needle), "{needle} missing from {flags}");
+        }
+        let script = inner_script(&flags);
+        let marker = script
+            .find("JAIL-STAGE limits")
+            .expect("the limits marker is missing");
+        let call = script
+            .find("exec prlimit ")
+            .expect("the prlimit exec is missing");
+        assert!(
+            marker < call,
+            "the marker must precede the prlimit exec: {script}"
+        );
+        assert!(
+            !script.contains("ulimit"),
+            "shell builtins must not carry the bounds: {script}"
+        );
+        // The two stages after `limits` belong to different shells: the
+        // middle script holds the second-unshare marker, the jail script
+        // opens at `mount`.
+        assert!(mid_script("--net").contains("JAIL-STAGE unshare(net/mount/ipc/pid)"));
+        assert!(jail_script(false).starts_with("echo 'JAIL-STAGE mount'"));
+    }
+
+    #[test]
     fn every_marker_in_the_scripts_names_a_known_stage() {
         // The scripts and the stage table are the protocol: a marker neither
         // side knows would mislabel the refusal.
-        let limits = limits_script(&BrowserJob {
-            program: String::new(),
-            ..BrowserJob::default()
-        });
         for script in [
-            inner_script("--ipc --pid"),
-            jail_script(&limits, false),
-            jail_script(&limits, true),
+            inner_script("--cpu=30"),
+            mid_script("--ipc --pid"),
+            jail_script(false),
+            jail_script(true),
         ] {
             for line in script.split(';').chain(script.split('\n')) {
                 if let Some(rest) = line.split('\'').nth(1).filter(|_| line.contains(MARKER)) {

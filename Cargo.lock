@@ -1108,6 +1108,7 @@ dependencies = [
 name = "intent-render"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
@@ -1139,7 +1140,6 @@ dependencies = [
  "intent-worker",
  "proptest",
  "reqwest",
- "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",

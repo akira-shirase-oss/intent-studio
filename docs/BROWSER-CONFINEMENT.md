@@ -22,7 +22,8 @@ the asset worker's profile is unchanged.
 - **No access to the database, Valkey, or the server's secrets** — follows from
   no-network + `env_clear` (no `DATABASE_URL`, no credentials, no proxy vars).
 - **Bounded CPU, memory, wall time, and output** — `RLIMIT_CPU`/`RLIMIT_AS`/
-  `RLIMIT_NPROC`/`RLIMIT_FSIZE` on the outer wrapper (inherited by the whole
+  `RLIMIT_NPROC`/`RLIMIT_FSIZE`/`RLIMIT_NOFILE` applied by `prlimit` around
+  the second `unshare` (inside the user namespace, inherited by the whole
   tree), a driver deadline, and the same `take(limit)` output bound the asset
   driver already uses.
 - **No persistence between jobs** — fresh namespaces per job, private tmpfs, and
@@ -38,18 +39,22 @@ the asset worker's profile is unchanged.
 | Fit | parent applies namespaces *around* the exec'd browser — matches the existing driver shape (spawn, env_clear, rlimits, deadline) | same idea, extra dep | heavyweight: daemon socket is itself a privileged surface |
 | Seccomp | the job gets a **broad** filter (browser syscalls are too many to enumerate); the namespaces + rlimits are the wall | same | same |
 
-The choice: **`unshare(1)` in two stages + shell `ulimit`s + process-group
+The choice: **`unshare(1)` in two stages + `prlimit(1)` bounds + process-group
 kill**. The driver wraps the browser in `unshare --user --map-root-user`;
 `unshare` itself performs the id-map writes — `uid_map` ("0 euid 1"), then
 `setgroups` deny, then `gid_map` — in the order kernels since Ubuntu's
 hardening require, then execs an inner shell that *verifies* the mapped
-state (the `idmap` stage: inner uid 0, `setgroups` denied, inner gid 0)
-before running a second `unshare --net --mount --ipc --pid --fork
---kill-child`. Inside that, a jail shell applies the `ulimit` bounds,
-mounts a private tmpfs, binds the bundle and system trees ro, `pivot_root`s,
-and `exec`s the browser. No unsafe code in the spawn path. A seccomp
-allowlist is rejected honestly: Chromium needs hundreds of syscalls; the
-namespaces carry the security, the rlimits carry the bounds.
+state (the `idmap` stage: inner uid 0, `setgroups` denied, inner gid 0).
+That shell then wraps the second `unshare` in util-linux `prlimit` — not
+shell `ulimit`, which CI 44900764407 proved non-portable: Ubuntu's `/bin/sh`
+is dash, whose `ulimit` has no `-u`/`-v`. `prlimit` also runs *inside* the
+user namespace, which `RLIMIT_NPROC` requires anyway: the bound counts
+tasks in the jail's namespace, not the caller's whole host-uid tree. Inside
+the second `unshare --net --mount --ipc --pid --fork --kill-child`, a jail
+shell mounts a private tmpfs, binds the bundle and system trees ro,
+`pivot_root`s, and `exec`s the browser. No unsafe code in the spawn path.
+A seccomp allowlist is rejected honestly: Chromium needs hundreds of
+syscalls; the namespaces carry the security, the rlimits carry the bounds.
 
 ## The id map: written by `unshare`, verified by the shell
 

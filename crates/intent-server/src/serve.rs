@@ -36,15 +36,18 @@ pub enum ShutdownOutcome {
 /// namespaces, mounts and `pivot_root` a real browser job gets, before
 /// readiness. A refusal names the stage the kernel denied; under production
 /// the service may not come up without the jail — fix the host
-/// (docs/OPERATOR_GUIDE.md), never weaken it. Development only warns: a
-/// contributor's machine may legitimately lack the profile.
-#[cfg(target_os = "linux")]
+/// (`docs/OPERATOR_GUIDE.md`), never weaken it. Development only warns: a
+/// contributor's machine may legitimately lack the profile. Off Linux the
+/// jail does not exist (`Unsupported`), so there is nothing to verify — the
+/// browser suite is CI's. Platform-neutral on purpose: every Linux-only
+/// body lives in `intent-render`, which the gate Linux-clippy's here.
 async fn browser_jail_selfcheck(config: &Config) -> anyhow::Result<()> {
     match intent_render::browser::selfcheck().await {
         Ok(()) => {
             tracing::info!("browser confinement jail verified");
             Ok(())
         }
+        Err(intent_render::browser::BrowserRefusal::Unsupported) => Ok(()),
         Err(e) if config.profile == crate::config::Profile::Production => {
             anyhow::bail!(
                 "browser confinement jail cannot start ({e}); refusing to serve — \
@@ -59,16 +62,6 @@ async fn browser_jail_selfcheck(config: &Config) -> anyhow::Result<()> {
             Ok(())
         }
     }
-}
-
-/// No jail exists off Linux — nothing to verify (the browser suite is CI's).
-#[cfg(not(target_os = "linux"))]
-#[expect(
-    clippy::unused_async,
-    reason = "the signature must match the Linux self-check"
-)]
-async fn browser_jail_selfcheck(_config: &Config) -> anyhow::Result<()> {
-    Ok(())
 }
 
 /// Builds the configured provider adapter.

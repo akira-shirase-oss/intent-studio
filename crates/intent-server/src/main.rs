@@ -47,11 +47,11 @@ enum Command {
     /// `INTENT_OPERATOR_PASSWORD_HASH`.
     HashPassword,
     /// Apply the process hardening, print the dumpable flag, and exit — the
-    /// shipped-binary proof that `main`'s hardening ran (Linux only). A
-    /// subcommand, not an env var: an `INTENT_PROBE_DUMPABLE` left in a unit's
+    /// shipped-binary proof that `main`'s hardening ran (the flag itself is
+    /// Linux-only; off it the probe refuses `Unsupported`). A subcommand,
+    /// not an env var: an `INTENT_PROBE_DUMPABLE` left in a unit's
     /// `EnvironmentFile` would turn `serve` into a no-op `exit(0)` `systemd`
     /// counts as success (NEW-5).
-    #[cfg(target_os = "linux")]
     ProbeDumpable,
     /// Check a run's acknowledgments against the database; exits 1 on any violation.
     Reconcile {
@@ -96,22 +96,6 @@ fn check_operator_password(password: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// On Linux the asset worker runs as the same user, and a dumpable process hands every
-/// same-uid reader its `/proc/<pid>/environ` — the database URL, the operator hash — plus its
-/// ptrace and `/proc/<pid>/mem` surface. Going non-dumpable closes all of it to anyone but
-/// root (D-011). A failure means the guarantee did not take; refuse to run.
-#[cfg(target_os = "linux")]
-fn deny_dumpable() -> anyhow::Result<()> {
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .context("prctl(PR_SET_DUMPABLE)")
-}
-
-/// Process-level hardening that must hold before the first byte is read.
-#[cfg(target_os = "linux")]
-fn harden_process() -> anyhow::Result<()> {
-    deny_dumpable()
-}
-
 /// `intent-server` — the deployed form: config, telemetry, then the server.
 async fn run_server() -> anyhow::Result<()> {
     let config = Config::from_env().context("loading configuration")?;
@@ -129,13 +113,11 @@ async fn run_server() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    harden_process()?;
+    intent_render::harden::harden_process()?;
     match Cli::parse().command.unwrap_or(Command::Serve) {
         Command::Serve => run_server().await?,
-        #[cfg(target_os = "linux")]
         Command::ProbeDumpable => {
-            println!("{:?}", rustix::process::dumpable_behavior()?);
+            println!("{}", intent_render::harden::probe_dumpable()?);
         }
         Command::CheckConfig => {
             let config = match Config::from_env() {
@@ -231,19 +213,6 @@ async fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_process_goes_non_dumpable() {
-        // There is no `Dumpable:` line in /proc/self/status — the flag answers only to
-        // PR_GET_DUMPABLE.
-        super::deny_dumpable().unwrap();
-        assert_eq!(
-            rustix::process::dumpable_behavior().unwrap(),
-            rustix::process::DumpableBehavior::NotDumpable,
-            "the flag did not go non-dumpable"
-        );
-    }
-
     #[test]
     fn the_operator_password_has_a_floor_and_a_ceiling() {
         use super::{MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARS, check_operator_password};
